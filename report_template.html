@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>agy キャッシュ保持の実測</title>
+<style>
+  :root { --a: #8a94a6; --b: #2563eb; --hit: #16a34a; --miss: #dc2626; --fg: #1f2937; --mute: #6b7280; --line: #e5e7eb; }
+  body { font: 14px/1.5 system-ui, "Segoe UI", "Yu Gothic UI", sans-serif; color: var(--fg); margin: 0; background: #f8fafc; }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  p.note { color: var(--mute); margin: 0 0 12px; font-size: 13px; }
+  section { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: end; }
+  .controls label { display: flex; flex-direction: column; font-size: 12px; color: var(--mute); gap: 2px; }
+  .controls label.inline { flex-direction: row; align-items: center; gap: 6px; color: var(--fg); font-size: 13px; }
+  select, input { font: inherit; padding: 3px 6px; }
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card h3 { font-size: 13px; margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+  .card dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; }
+  .card dt { color: var(--mute); }
+  .card dd { margin: 0; font-variant-numeric: tabular-nums; }
+  svg { display: block; width: 100%; height: auto; }
+  svg text { font-size: 11px; fill: var(--mute); }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 3px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child, th.l, td.l { text-align: left; }
+  .tables { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--mute); margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>agy キャッシュ保持の実測</h1>
+  <p class="note" id="meta"></p>
+
+  <section>
+    <div class="controls">
+      <label>モデル<select id="model"></select></label>
+      <label>取得元<select id="source"><option value="">すべて</option><option value="cli">CLI</option><option value="ide">IDE</option></select></label>
+      <label>比較の境界日（この日以降が「直近」）<input type="date" id="split"></label>
+      <label>直前の入力がこのトークン数以上<input type="number" id="minPrompt" value="4096" step="1024" min="0" style="width:7em"></label>
+    </div>
+    <p class="note" style="margin:10px 0 0">「間隔」は同じ会話（サブエージェントは別扱い）で、直前のリクエストが終わってから次のリクエストを始めるまでの時間。
+      「再利用率」は、次のリクエストでキャッシュから読めたトークン数 ÷ 直前のリクエストの入力合計。
+      入力合計が直前より減ったもの（会話の圧縮などで先頭が変わったもの）と、各会話の最初のリクエストは除外している。</p>
+  </section>
+
+  <section>
+    <div class="cards" id="cards"></div>
+  </section>
+
+  <section>
+    <h2>間隔ごとのキャッシュヒット率</h2>
+    <p class="note">キャッシュから 1 トークン以上読めたリクエストの割合。棒の上の数字はリクエスト数。ヒット率が落ちる間隔が、キャッシュが保持された時間の目安になる。</p>
+    <div class="legend" id="legend1"></div>
+    <svg id="buckets" viewBox="0 0 1060 300"></svg>
+  </section>
+
+  <section>
+    <h2>間隔と再利用率（1 点 = 1 リクエスト）</h2>
+    <p class="note">横軸は対数。下端に並ぶ点はキャッシュから何も読めなかったリクエスト。</p>
+    <div class="legend" id="legend2"></div>
+    <svg id="scatter" viewBox="0 0 1060 340"></svg>
+  </section>
+
+  <section>
+    <h2>日ごとのキャッシュ読み取り率</h2>
+    <p class="note">線: その日の入力トークンのうちキャッシュから読んだ割合（すべてのリクエスト）。点: 間隔 5 分以上のリクエストのヒット率（3 件以上の日のみ）。灰色の棒: リクエスト数。</p>
+    <svg id="daily" viewBox="0 0 1060 260"></svg>
+  </section>
+
+  <section>
+    <div class="tables">
+      <div><h2>間隔が長かったヒット</h2><table id="longHits"></table></div>
+      <div><h2>間隔が短かったミス</h2><table id="shortMiss"></table></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const DATA = /*__DATA__*/null;
+const ST = Object.fromEntries(DATA.statuses.map((s, i) => [s, i]));
+// rows: [start, gap, input, cacheRead, prevPrompt, model, status, conv, source, output]
+const R = DATA.rows.map(r => ({ start: r[0], gap: r[1], input: r[2], cache: r[3], prev: r[4], model: r[5], status: r[6], conv: r[7], source: r[8], output: r[9] }));
+
+const BUCKETS = [
+  [0, 30, '<30秒'], [30, 60, '30秒–1分'], [60, 120, '1–2分'], [120, 300, '2–5分'], [300, 600, '5–10分'],
+  [600, 1200, '10–20分'], [1200, 1800, '20–30分'], [1800, 3600, '30–60分'], [3600, 7200, '1–2時間'], [7200, Infinity, '2時間以上'],
+];
+const COLOR = { a: getComputedStyle(document.documentElement).getPropertyValue('--a').trim(), b: getComputedStyle(document.documentElement).getPropertyValue('--b').trim() };
+const $ = id => document.getElementById(id);
+const pct = x => x == null || isNaN(x) ? '–' : (x * 100).toFixed(1) + '%';
+const fmtGap = s => s == null ? '–' : s < 60 ? s.toFixed(0) + '秒' : s < 3600 ? (s / 60).toFixed(1) + '分' : (s / 3600).toFixed(2) + '時間';
+const fmtDate = t => new Date(t * 1000).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const dayKey = t => { const d = new Date(t * 1000); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// --- 初期化 ---
+{
+  const counts = DATA.models.map((_, i) => R.filter(r => r.model === i).length);
+  const order = DATA.models.map((m, i) => i).sort((a, b) => counts[b] - counts[a]);
+  $('model').innerHTML = '<option value="">すべて</option>' + order.map(i => `<option value="${i}">${esc(DATA.models[i])}（${counts[i]}）</option>`).join('');
+  const last = R[R.length - 1].start;
+  $('split').value = dayKey(last - 7 * 86400);
+  $('meta').textContent = `${R.length} リクエスト / ${DATA.conversations.length} 会話 / ${fmtDate(R[0].start)} 〜 ${fmtDate(last)}`;
+  for (const id of ['model', 'source', 'split', 'minPrompt']) $(id).addEventListener('input', render);
+  const lg = `<span><span class="swatch" style="background:${COLOR.a}"></span> 境界日より前</span><span><span class="swatch" style="background:${COLOR.b}"></span> 境界日以降（直近）</span>`;
+  $('legend1').innerHTML = $('legend2').innerHTML = lg;
+}
+
+function filtered() {
+  const m = $('model').value, src = $('source').value;
+  return R.filter(r => (m === '' || r.model === +m) && (src === '' || r.source === src));
+}
+
+function render() {
+  const all = filtered();
+  const splitT = new Date($('split').value + 'T00:00:00').getTime() / 1000;
+  const minPrompt = +$('minPrompt').value || 0;
+  const usable = all.filter(r => (r.status === ST.hit || r.status === ST.miss) && r.prev >= minPrompt);
+  const A = usable.filter(r => r.start < splitT), B = usable.filter(r => r.start >= splitT);
+  cards(all, A, B, splitT);
+  buckets(A, B);
+  scatter(A, B);
+  daily(all, usable);
+  tables(usable);
+}
+
+function stats(rows) {
+  const hits = rows.filter(r => r.status === ST.hit);
+  const misses = rows.filter(r => r.status === ST.miss);
+  const longGap = rows.filter(r => r.gap >= 300);
+  const maxHit = hits.reduce((m, r) => Math.max(m, r.gap), -1);
+  const minMiss = misses.reduce((m, r) => Math.min(m, r.gap), Infinity);
+  return {
+    n: rows.length,
+    hitRate: rows.length ? hits.length / rows.length : NaN,
+    reuse: rows.length ? rows.reduce((s, r) => s + Math.min(1, r.cache / r.prev), 0) / rows.length : NaN,
+    longN: longGap.length,
+    longHit: longGap.length ? longGap.filter(r => r.status === ST.hit).length / longGap.length : NaN,
+    maxHit: maxHit >= 0 ? maxHit : null,
+    minMiss: isFinite(minMiss) ? minMiss : null,
+  };
+}
+
+function cards(all, A, B, splitT) {
+  const tokenRate = rows => { const p = rows.reduce((s, r) => s + r.input + r.cache, 0); return p ? rows.reduce((s, r) => s + r.cache, 0) / p : NaN; };
+  const card = (title, color, rows, raw) => {
+    const s = stats(rows);
+    return `<div class="card"><h3><span class="swatch" style="background:${color}"></span>${title}</h3><dl>
+      <dt>入力トークンのキャッシュ読み取り率</dt><dd>${pct(tokenRate(raw))}（全リクエスト ${raw.length} 件）</dd>
+      <dt>分析対象のリクエスト</dt><dd>${s.n}</dd>
+      <dt>ヒット率</dt><dd>${pct(s.hitRate)}（平均再利用率 ${pct(s.reuse)}）</dd>
+      <dt>間隔 5 分以上のヒット率</dt><dd>${pct(s.longHit)}（${s.longN} 件）</dd>
+      <dt>ヒットした最長の間隔</dt><dd>${fmtGap(s.maxHit)}</dd>
+      <dt>ミスした最短の間隔</dt><dd>${fmtGap(s.minMiss)}</dd>
+    </dl></div>`;
+  };
+  $('cards').innerHTML = card('境界日より前', COLOR.a, A, all.filter(r => r.start < splitT)) + card('境界日以降（直近）', COLOR.b, B, all.filter(r => r.start >= splitT));
+}
+
+const W = 1060, PAD = { l: 48, r: 12, t: 14, b: 34 };
+function axisY(h, ticks, fmt) {
+  return ticks.map(v => { const y = PAD.t + (1 - v) * (h - PAD.t - PAD.b); return `<line x1="${PAD.l}" x2="${W - PAD.r}" y1="${y}" y2="${y}" stroke="#eef0f3"/><text x="${PAD.l - 6}" y="${y + 4}" text-anchor="end">${fmt(v)}</text>`; }).join('');
+}
+
+function buckets(A, B) {
+  const H = 300, iw = W - PAD.l - PAD.r, ih = H - PAD.t - PAD.b, gw = iw / BUCKETS.length, bw = gw * 0.36;
+  let s = axisY(H, [0, .25, .5, .75, 1], v => v * 100 + '%');
+  BUCKETS.forEach(([lo, hi, label], i) => {
+    const x0 = PAD.l + i * gw + gw / 2;
+    [[A, COLOR.a, -1], [B, COLOR.b, 0]].forEach(([rows, color, off]) => {
+      const inB = rows.filter(r => r.gap >= lo && r.gap < hi);
+      const x = x0 + off * bw;
+      if (!inB.length) { s += `<text x="${x + bw / 2}" y="${PAD.t + ih - 4}" text-anchor="middle">0</text>`; return; }
+      const rate = inB.filter(r => r.status === ST.hit).length / inB.length, h = rate * ih;
+      s += `<rect x="${x}" y="${PAD.t + ih - h}" width="${bw - 2}" height="${h}" fill="${color}"><title>${label}: ${pct(rate)}（${inB.length} 件）</title></rect>`;
+      s += `<text x="${x + bw / 2 - 1}" y="${PAD.t + ih - h - 3}" text-anchor="middle">${inB.length}</text>`;
+    });
+    s += `<text x="${x0}" y="${H - 12}" text-anchor="middle" style="fill:#374151">${label}</text>`;
+  });
+  $('buckets').innerHTML = s;
+}
+
+function scatter(A, B) {
+  const H = 340, iw = W - PAD.l - PAD.r, ih = H - PAD.t - PAD.b;
+  const lo = Math.log10(1), hi = Math.log10(4 * 3600);
+  const xOf = g => PAD.l + (Math.log10(Math.max(1, Math.min(g, 4 * 3600))) - lo) / (hi - lo) * iw;
+  const yOf = v => PAD.t + (1 - v) * ih;
+  let s = axisY(H, [0, .25, .5, .75, 1], v => v * 100 + '%');
+  [[1, '1秒'], [10, '10秒'], [60, '1分'], [300, '5分'], [600, '10分'], [1800, '30分'], [3600, '1時間'], [3 * 3600, '3時間']].forEach(([g, t]) => {
+    const x = xOf(g); s += `<line x1="${x}" x2="${x}" y1="${PAD.t}" y2="${PAD.t + ih}" stroke="#eef0f3"/><text x="${x}" y="${H - 12}" text-anchor="middle">${t}</text>`;
+  });
+  for (const [rows, color] of [[A, COLOR.a], [B, COLOR.b]]) {
+    for (const r of rows) {
+      const v = Math.min(1, r.cache / r.prev), jitter = r.status === ST.miss ? Math.random() * 6 : 0;
+      s += `<circle cx="${xOf(r.gap).toFixed(1)}" cy="${(yOf(v) - jitter).toFixed(1)}" r="2.6" fill="${color}" fill-opacity="0.45"><title>${fmtDate(r.start)} 間隔 ${fmtGap(r.gap)} / 再利用 ${pct(v)}（${r.cache}/${r.prev}）</title></circle>`;
+    }
+  }
+  $('scatter').innerHTML = s;
+}
+
+function daily(all, usable) {
+  const days = [...new Set(all.map(r => dayKey(r.start)))].sort();
+  if (!days.length) { $('daily').innerHTML = ''; return; }
+  const H = 260, iw = W - PAD.l - PAD.r, ih = H - PAD.t - PAD.b;
+  const first = new Date(days[0] + 'T00:00:00'), last = new Date(days[days.length - 1] + 'T00:00:00');
+  const span = Math.max(1, Math.round((last - first) / 86400000) + 1), dw = iw / span;
+  const xOf = k => PAD.l + Math.round((new Date(k + 'T00:00:00') - first) / 86400000) * dw;
+  const byDay = {};
+  for (const r of all) (byDay[dayKey(r.start)] ??= { p: 0, c: 0, n: 0, lh: 0, ln: 0 }), byDay[dayKey(r.start)].p += r.input + r.cache, byDay[dayKey(r.start)].c += r.cache, byDay[dayKey(r.start)].n++;
+  for (const r of usable) if (r.gap >= 300) { const d = byDay[dayKey(r.start)]; d.ln++; if (r.status === ST.hit) d.lh++; }
+  const maxN = Math.max(...Object.values(byDay).map(d => d.n));
+  let s = axisY(H, [0, .25, .5, .75, 1], v => v * 100 + '%');
+  let path = '';
+  for (const k of days) {
+    const d = byDay[k], x = xOf(k), bh = d.n / maxN * ih * 0.5;
+    s += `<rect x="${x}" y="${PAD.t + ih - bh}" width="${Math.max(1, dw - 1)}" height="${bh}" fill="#e5e7eb"><title>${k}: ${d.n} 件</title></rect>`;
+    if (d.p) path += `${path ? 'L' : 'M'}${(x + dw / 2).toFixed(1)},${(PAD.t + (1 - d.c / d.p) * ih).toFixed(1)}`;
+  }
+  s += `<path d="${path}" fill="none" stroke="${COLOR.b}" stroke-width="1.5"/>`;
+  for (const k of days) {
+    const d = byDay[k];
+    if (d.ln >= 3) s += `<circle cx="${xOf(k) + dw / 2}" cy="${PAD.t + (1 - d.lh / d.ln) * ih}" r="3.5" fill="#f59e0b"><title>${k}: 間隔 5 分以上のヒット率 ${pct(d.lh / d.ln)}（${d.ln} 件）</title></circle>`;
+  }
+  const step = Math.ceil(span / 12);
+  for (let i = 0; i < span; i += step) {
+    const d = new Date(first.getTime() + i * 86400000);
+    s += `<text x="${PAD.l + i * dw + dw / 2}" y="${H - 12}" text-anchor="middle">${d.getMonth() + 1}/${d.getDate()}</text>`;
+  }
+  $('daily').innerHTML = s;
+}
+
+function tables(usable) {
+  const head = '<tr><th class="l">日時</th><th>間隔</th><th>キャッシュ読み取り</th><th>直前の入力</th><th class="l">会話</th></tr>';
+  const row = r => `<tr><td>${fmtDate(r.start)}</td><td>${fmtGap(r.gap)}</td><td>${r.cache.toLocaleString()}</td><td>${r.prev.toLocaleString()}</td><td class="l" title="${esc(DATA.conversations[r.conv])}">${esc(DATA.conversations[r.conv].slice(0, 8))}</td></tr>`;
+  const hits = usable.filter(r => r.status === ST.hit).sort((a, b) => b.gap - a.gap).slice(0, 15);
+  const miss = usable.filter(r => r.status === ST.miss).sort((a, b) => a.gap - b.gap).slice(0, 15);
+  $('longHits').innerHTML = head + hits.map(row).join('');
+  $('shortMiss').innerHTML = head + miss.map(row).join('');
+}
+
+render();
+</script>
+</body>
+</html>
